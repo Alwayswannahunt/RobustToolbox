@@ -451,7 +451,7 @@ public abstract partial class SharedPhysicsSystem
                 node = node.Next;
 
                 if (!contact.Enabled)
-                    return;
+                    continue;
 
                 DebugTools.Assert(contact.BodyA is not null);
                 DebugTools.Assert(contact.BodyB is not null);
@@ -703,6 +703,9 @@ public abstract partial class SharedPhysicsSystem
     {
         if (count == 0)
             return;
+
+        using var _mz = _prof.Group("Generate Manifolds");
+        // var wake = ArrayPool<bool>.Shared.Rent(count); // SS220-optimization
 
         _parallel.ProcessNow(new ManifoldsJob()
         {

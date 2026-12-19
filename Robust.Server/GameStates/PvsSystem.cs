@@ -5,6 +5,7 @@ using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using Microsoft.Extensions.ObjectPool;
 using Prometheus;
 using Robust.Server.Configuration;
@@ -28,7 +29,6 @@ namespace Robust.Server.GameStates;
 internal sealed partial class PvsSystem : EntitySystem
 {
     [Dependency] private IConfigurationManager _configManager = default!;
-    [Dependency] private INetworkedMapManager _mapManager = default!;
     [Dependency] private IServerEntityNetworkManager _netEntMan = default!;
     [Dependency] private IPlayerManager _playerManager = default!;
     [Dependency] private IParallelManager _parallelManager = default!;
@@ -40,10 +40,13 @@ internal sealed partial class PvsSystem : EntitySystem
     [Dependency] private IParallelManagerInternal _parallelMgr = default!;
     [Dependency] private PvsOverrideSystem _pvsOverride = default!;
     [Dependency] private IServerReplayRecordingManager _replay = default!;
+    [Dependency] private SharedMapSystem _maps = default!;
 
     // TODO make this a cvar. Make it in terms of seconds and tie it to tick rate?
     // Main issue is that I CBF figuring out the logic for handling it changing mid-game.
     public const int DirtyBufferSize = 20;
+
+    private static readonly TimeSpan FullStateRequestCooldown = TimeSpan.FromSeconds(1);
     // Note: If a client has ping higher than TickBuffer / TickRate, then the server will treat every entity as if it
     // had entered PVS for the first time. Note that due to the PVS budget, this buffer is easily overwhelmed.
 
@@ -78,6 +81,8 @@ internal sealed partial class PvsSystem : EntitySystem
     private PvsChunkJob _chunkJob;
     private PvsLeaveJob _leaveJob;
     private PvsDeletionsJob _deletionJob;
+    private PvsSendJob _sendJob;
+    private GameTick _sendTick;
 
     private EntityQuery<EyeComponent> _eyeQuery;
     private EntityQuery<MetaDataComponent> _metaQuery;
@@ -140,6 +145,7 @@ internal sealed partial class PvsSystem : EntitySystem
             throw new Exception($"Pvs struct sizes must match");
 
         _deletionJob = new PvsDeletionsJob(this);
+        _sendJob = new PvsSendJob(this);
         _leaveJob = new PvsLeaveJob(this);
         _chunkJob = new PvsChunkJob(this);
         _ackJob = new PvsAckJob(this);
@@ -151,7 +157,8 @@ internal sealed partial class PvsSystem : EntitySystem
         SubscribeLocalEvent<MapRemovedEvent>(OnMapChanged);
         SubscribeLocalEvent<GridRemovalEvent>(OnGridRemoved);
         SubscribeLocalEvent<TransformComponent, TransformStartupEvent>(OnTransformStartup);
-
+        SubscribeLocalEvent<ChunkEntityAddedEvent>(OnChunkEntityAdded);
+        SubscribeLocalEvent<ChunkEntityRemovedEvent>(OnChunkEntityRemoved);
         _playerManager.PlayerStatusChanged += OnPlayerStatusChanged;
         _transform.OnBeforeMoveEvent += OnEntityMove;
         EntityManager.EntityAdded += OnEntityAdded;
@@ -225,7 +232,7 @@ internal sealed partial class PvsSystem : EntitySystem
         // Get visible chunks, and update any dirty chunks.
         BeforeSerializeStates();
 
-        // Construct & serialize the game state for each player (and for the replay).
+        // Construct & serialize the game state for each player (and update the replay).
         SerializeStates();
 
         foreach (var uid in _toDelete)
@@ -237,7 +244,7 @@ internal sealed partial class PvsSystem : EntitySystem
         // Compress & send the states.
         SendStates();
 
-        // Cull deletion history
+        // Cull deletion history.
         AfterSerializeStates();
 
         ProcessLeavePvs();
@@ -256,11 +263,18 @@ internal sealed partial class PvsSystem : EntitySystem
         _async = value;
     }
 
-    // TODO PVS rate limit this?
     private void OnClientRequestFull(ICommonSession session, GameTick tick, NetEntity? missingEntity)
     {
         if (!PlayerData.TryGetValue(session, out var pvsSession))
             return;
+
+        // A full state rebuild is expensive and the request is sent reliably.
+        // Coalesce requests while one is pending and rate limit subsequent ones.
+        var realTime = _gameTiming.RealTime;
+        if (pvsSession.RequestedFull || pvsSession.FullStateRequestCooldownEnd > realTime)
+            return;
+
+        pvsSession.FullStateRequestCooldownEnd = realTime + FullStateRequestCooldown;
 
         var lastAcked = pvsSession.LastReceivedAck;
 
@@ -269,8 +283,15 @@ internal sealed partial class PvsSystem : EntitySystem
 
         if (missingEntity != null)
         {
-            var (entity, meta) = GetEntityData(missingEntity.Value);
-            sb.Append($" Apparently they received an entity without metadata: {ToPrettyString(entity)}.");
+            if (TryGetEntityData(missingEntity.Value, out var uid, out _))
+            {
+                sb.Append($" Apparently they received an entity without metadata: {ToPrettyString(uid)}.");
+            }
+            else
+            {
+                sb.Append($" Apparently they received an entity without metadata (No entity found).");
+            }
+
             //sb.Append($" Entity last seen: {meta.PvsData[sessionData.Index].EntityLastAcked}");
         }
 
@@ -280,8 +301,8 @@ internal sealed partial class PvsSystem : EntitySystem
 
     private void ForceFullState(PvsSession session)
     {
-        _leaveTask?.WaitOne();
-        _leaveTask = null;
+        WaitSendTask();
+        WaitLeaveTask();
         session.LastReceivedAck = _gameTiming.CurTick;
         session.RequestedFull = true;
         ClearSendHistory(session);
@@ -314,7 +335,7 @@ internal sealed partial class PvsSystem : EntitySystem
     {
         using var _ = Histogram.WithLabels("Cull History").NewTimer();
         CullDeletionHistoryUntil(oldestAck);
-        _mapManager.CullDeletionHistory(oldestAck);
+        _maps.CullDeletionHistory(oldestAck);
     }
 
     private void GetEntityStates(PvsSession session)
@@ -460,8 +481,8 @@ internal sealed partial class PvsSystem : EntitySystem
 
     internal void ProcessDisconnections()
     {
-        _leaveTask?.WaitOne();
-        _leaveTask = null;
+        WaitSendTask();
+        WaitLeaveTask();
 
         lock (PendingAcks)
         {
@@ -479,6 +500,26 @@ internal sealed partial class PvsSystem : EntitySystem
         }
 
         _disconnected.Clear();
+    }
+
+    private WaitHandle? _sendTask;
+
+    private void WaitSendTask()
+    {
+        _sendTask?.WaitOne();
+        _sendTask = null;
+    }
+
+    private void WaitLeaveTask()
+    {
+        _leaveTask?.WaitOne();
+        _leaveTask = null;
+    }
+
+    private void WaitDeletionTask()
+    {
+        _deletionTask?.WaitOne();
+        _deletionTask = null;
     }
 
     internal void CacheSessionData(ICommonSession[] players)

@@ -15,8 +15,8 @@ public sealed class DependencyNullableAnalyzer : DiagnosticAnalyzer
         Diagnostics.IdDependencyNullable,
         "Dependencies should not be nullable types",
         "[Dependency] field '{0}' is a nullable type. This has no effect and will be disallowed in the future.",
-        "Usage",
-        DiagnosticSeverity.Info, // TODO SS220-remove-when-all-builds-ready
+        DiagnosticCategories.Usage,
+        DiagnosticSeverity.Warning,
         true);
 
     public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics => [Rule];

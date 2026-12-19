@@ -16,32 +16,32 @@ public sealed class HasDependenciesAnalyzer : DiagnosticAnalyzer
         Diagnostics.IdHasDependenciesNotPartial,
         "Type has dependencies but is not partial",
         "Type '{0}' has [Dependency] fields but is not partial. This will be required in the future.",
-        "Usage",
-        DiagnosticSeverity.Info, // TODO SS220-remove-when-all-builds-ready
+        DiagnosticCategories.Usage,
+        DiagnosticSeverity.Warning,
         true);
 
     public static readonly DiagnosticDescriptor DiagnosticNotPartialParent = new(
         Diagnostics.IdHasDependenciesNotPartialParent,
         "Type has dependencies but is not in a partial type",
         "Type '{0}' has [Dependency] fields but is nested in a non-partial type. The parent being partial will be required in the future.",
-        "Usage",
-        DiagnosticSeverity.Info, // TODO SS220-remove-when-all-builds-ready
+        DiagnosticCategories.Usage,
+        DiagnosticSeverity.Warning,
         true);
 
     public static readonly DiagnosticDescriptor DiagnosticReadOnly = new(
         Diagnostics.IdHasDependenciesReadOnly,
         "Dependency field is readonly",
         "Field '{0}' is a [Dependency] but is readonly. This will be an error in the future.",
-        "Usage",
-        DiagnosticSeverity.Info, // TODO SS220-remove-when-all-builds-ready
+        DiagnosticCategories.Usage,
+        DiagnosticSeverity.Warning,
         true);
 
     public static readonly DiagnosticDescriptor DiagnosticPropertyField = new(
         Diagnostics.IdHasDependenciesPropertyField,
         "Property backing fields cannot be a dependency",
         "Property '{0}' has a backing field marked with [Dependency]. This will be an error in the future.",
-        "Usage",
-        DiagnosticSeverity.Info, // TODO SS220-remove-when-all-builds-ready
+        DiagnosticCategories.Usage,
+        DiagnosticSeverity.Warning,
         true);
 
     public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics =>

@@ -26,12 +26,12 @@ internal sealed partial class PvsSystem
         if (!PlayerData.TryGetValue(session, out var sessionData))
             return;
 
-        if (ackedTick <= sessionData.LastReceivedAck)
-            return;
-
-        sessionData.LastReceivedAck = ackedTick;
         lock (PendingAcks)
         {
+            if (ackedTick <= sessionData.LastReceivedAck)
+                return;
+
+            sessionData.LastReceivedAck = ackedTick;
             PendingAcks.Add(session);
         }
     }
@@ -42,21 +42,21 @@ internal sealed partial class PvsSystem
     /// <param name="histogram"></param>
     private WaitHandle? ProcessQueuedAcks()
     {
-        lock (PendingAcks)
+        // ProcessDisconnections has already waited for the send job and this runs on the game thread too sooo.
+        // ReSharper disable InconsistentlySynchronizedField
+        if (PendingAcks.Count == 0)
+            return null;
+
+        _toAck.Clear();
+
+        foreach (var session in PendingAcks)
         {
-            if (PendingAcks.Count == 0)
-                return null;
-
-            _toAck.Clear();
-
-            foreach (var session in PendingAcks)
-            {
-                if (session.Status != SessionStatus.Disconnected)
-                    _toAck.Add(GetOrNewPvsSession(session));
-            }
-
-            PendingAcks.Clear();
+            if (session.Status != SessionStatus.Disconnected)
+                _toAck.Add(GetOrNewPvsSession(session));
         }
+
+        PendingAcks.Clear();
+        // ReSharper restore InconsistentlySynchronizedField
 
         if (!_async)
         {

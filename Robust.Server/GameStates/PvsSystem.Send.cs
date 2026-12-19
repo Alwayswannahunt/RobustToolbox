@@ -1,15 +1,16 @@
 using System;
-using System.Threading.Tasks;
 using Prometheus;
 using Robust.Shared.Log;
 using Robust.Shared.Network.Messages;
 using Robust.Shared.Player;
-#if DEBUG
-// ss220 add debug player session using start
-using Robust.Shared.SS220.Player;
-// ss220 add debug player session using end
-#endif
+using Robust.Shared.Threading;
+using Robust.Shared.Timing;
 using Robust.Shared.Utility;
+// ss220 add debug player session using start
+#if DEBUG
+using Robust.Shared.SS220.Player;
+#endif
+// ss220 add debug player session using end
 
 namespace Robust.Server.GameStates;
 
@@ -20,82 +21,96 @@ internal sealed partial class PvsSystem
     /// </summary>
     private void SendStates()
     {
-        // TODO PVS make this async
-        // AFAICT ForEachAsync doesn't support using a threadlocal PvsThreadResources.
-        // Though if it is getting pooled, does it really matter?
+        DebugTools.AssertNull(_sendTask);
+        _sendTick = _gameTiming.CurTick;
 
-        // If this does get run async, then ProcessDisconnections() has to ensure that the job has finished before modifying
-        // the sessions array
+        if (_async)
+        {
+            _sendTask = _parallelManager.Process(_sendJob, _sendJob.Count);
+            return;
+        }
 
         using var _ = Histogram.WithLabels("Send States").NewTimer();
-        var opts = new ParallelOptions {MaxDegreeOfParallelism = _parallelMgr.ParallelProcessCount};
-        Parallel.ForEach(_sessions, opts, _threadResourcesPool.Get, SendSessionState, _threadResourcesPool.Return);
+        _parallelManager.ProcessNow(_sendJob, _sendJob.Count);
     }
 
-    private PvsThreadResources SendSessionState(PvsSession data, ParallelLoopState state, PvsThreadResources resource)
+    private void SendSessionState(PvsSession data, ZStdCompressionContext ctx, GameTick sendTick)
     {
-        try
-        {
-            SendSessionState(data, resource.CompressionContext);
-        }
-        catch (Exception e)
-        {
-            Log.Log(LogLevel.Error, e, $"Caught exception while sending mail for {data.Session}.");
-        }
+        // Ensure it gets disposed if any exceptions happen.
+        using var stateStream = data.StateStream;
+        data.StateStream = null;
 
-        return resource;
-    }
-
-    private void SendSessionState(PvsSession data, ZStdCompressionContext ctx)
-    {
-        DebugTools.AssertEqual(data.State, null);
-
-        try
-        {
-            if (data.Session.Channel is { } channel && channel is not DummyChannel
+        // PVS benchmarks use dummy sessions.
+        // ReSharper disable once ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract
+        if (data.Session.Channel is not DummyChannel
 // ss220 add debug player session start
 #if DEBUG
-                && channel is not DebugNetChannel
+            && data.Session.Channel is not DebugNetChannel
 #endif
-                )
+            )
 // ss220 add debug player session end
-            {
-                if (!channel.IsConnected)
-                    return;
+        {
+            if (!data.Session.Channel.IsConnected)
+                return;
 
-                DebugTools.AssertNotEqual(data.StateStream, null);
-                var msg = new MsgState
-                {
-                    StateStream = data.StateStream,
-                    ForceSendReliably = data.ForceSendReliably,
-                    CompressionContext = ctx
-                };
-
-                _netMan.ServerSendMessage(msg, channel);
-                if (msg.ShouldSendReliably())
-                {
-                    data.RequestedFull = false;
-                    data.LastReceivedAck = _gameTiming.CurTick;
-                    lock (PendingAcks)
-                    {
-                        PendingAcks.Add(data.Session);
-                    }
-                }
-            }
-            else
+            DebugTools.AssertNotEqual(stateStream, null);
+            var msg = new MsgState
             {
-                data.LastReceivedAck = _gameTiming.CurTick;
+                StateStream = stateStream,
+                ForceSendReliably = data.ForceSendReliably,
+                CompressionContext = ctx
+            };
+
+            _netMan.ServerSendMessage(msg, data.Session.Channel);
+            // The channel can disconnect between our check and the network manager's check.
+            if (msg.HasWritten && msg.ShouldSendReliably())
+            {
                 data.RequestedFull = false;
                 lock (PendingAcks)
                 {
+                    data.LastReceivedAck = sendTick;
                     PendingAcks.Add(data.Session);
                 }
             }
         }
-        finally
+        else
         {
-            data.StateStream?.Dispose();
-            data.StateStream = null;
+            // Always "ack" dummy sessions.
+            data.RequestedFull = false;
+            lock (PendingAcks)
+            {
+                data.LastReceivedAck = sendTick;
+                PendingAcks.Add(data.Session);
+            }
+        }
+    }
+
+    private record struct PvsSendJob(PvsSystem _pvs) : IParallelRobustJob
+    {
+        public int BatchSize => 1;
+        private PvsSystem _pvs = _pvs;
+        public int Count => _pvs._sessions.Length;
+
+        public void Execute(int index)
+        {
+            var data = _pvs._sessions[index];
+            var resource = _pvs._threadResourcesPool.Get();
+
+            try
+            {
+                _pvs.SendSessionState(data, resource.CompressionContext, _pvs._sendTick);
+            }
+            catch (Exception e)
+            {
+                _pvs.Log.Log(LogLevel.Error, e, $"Caught exception while sending mail for {data.Session}.");
+#if !EXCEPTION_TOLERANCE
+                throw;
+#endif
+            }
+            finally
+            {
+                _pvs._threadResourcesPool.Return(resource);
+            }
         }
     }
 }

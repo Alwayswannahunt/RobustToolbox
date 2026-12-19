@@ -34,7 +34,7 @@ internal sealed partial class PvsSystem
     }
 
     /// <summary>
-    /// Get and serialize a <see cref="GameState"/> for a single session (or the current replay).
+    /// Get and serialize a <see cref="GameState"/> for a single session (or update the current replay).
     /// </summary>
     private void SerializeState(int i)
     {
@@ -65,49 +65,24 @@ internal sealed partial class PvsSystem
     /// </summary>
     private void SerializeSessionState(PvsSession data)
     {
-        try
-        {
-            if (!TryComputeSessionState(data))
-                return;
-            InterlockedHelper.Min(ref _oldestAck, data.FromTick.Value);
-            DebugTools.AssertEqual(data.StateStream, null);
+        var state = ComputeSessionState(data);
+        InterlockedHelper.Min(ref _oldestAck, data.FromTick.Value);
+        DebugTools.AssertEqual(data.StateStream, null);
 
-            // PVS benchmarks use dummy sessions.
-            // ReSharper disable once ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract
-            if (data.Session.Channel is not DummyChannel
-// ss220 add debug player session start
+        // PVS benchmarks use dummy sessions.
+        // ReSharper disable once ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract
+        if (data.Session.Channel is not DummyChannel
+        // ss220 add debug player session start
 #if DEBUG
-                && data.Session.Channel is not DebugNetChannel
+            && data.Session.Channel is not DebugNetChannel
 #endif
-                )
+            )
 // ss220 add debug player session end
-            {
-                data.StateStream = RobustMemoryManager.GetMemoryStream();
-                _serializer.SerializeDirect(data.StateStream, data.State);
-            }
-        }
-        finally
         {
-            ReleasePooledStateData(data);
-            data.ClearState();
+            data.StateStream = RobustMemoryManager.GetMemoryStream();
+            _serializer.SerializeDirect(data.StateStream, state);
         }
-    }
 
-    private void ReleasePooledStateData(PvsSession data)
-    {
-        var states = data.States;
-        for (var i = 0; i < states.Count; i++)
-        {
-            var state = states[i];
-            var changes = state.ComponentChanges.Value;
-            if (changes is List<ComponentChange> list)
-                _componentChangeListPool.Return(list);
-
-            if (state.NetComponents != null)
-            {
-                _netComponentSetPool.Return(state.NetComponents);
-                state.NetComponents = null;
-            }
-        }
+        ClearSessionState(data);
     }
 }
